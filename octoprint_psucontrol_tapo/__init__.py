@@ -1,17 +1,39 @@
 # coding=utf-8
 from __future__ import absolute_import
+import os
 import threading
+import time
 
 __author__ = "Dennis Schwerdel <schwerdel@gmail.com>"
 __license__ = "GNU Affero General Public License http://www.gnu.org/licenses/agpl.html"
 __copyright__ = "Copyright (C) 2022 Dennis Schwerdel - Released under terms of the AGPLv3 License"
 
 import octoprint.plugin
-from .tapo import P100
+from .tapo import P100, TapoAuthError, ThirdPartyBlockedError
 from . import tapo
 
+# PSU Control polls get_psu_state() several times a second. Refresh the cached value at
+# most this often, otherwise every poll opens a new connection to the plug.
+MIN_REFRESH_INTERVAL = 2.0
+
+
+def _mask(key, value):
+    """Render a settings value safe to write into octoprint.log."""
+    if not value:
+        return "<empty>"
+    if key == "password":
+        return "<set>"
+    if key == "username":
+        name, at, domain = str(value).partition("@")
+        return "{}***{}{}".format(name[:1], at, domain)
+    return value
+
+
+# RestartNeedingPlugin is deliberately not listed: AssetPlugin already derives from it,
+# and naming it here as well puts a base class ahead of its own subclass, which makes
+# the MRO unsolvable and the plugin fail to import.
 class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
-                      octoprint.plugin.RestartNeedingPlugin,
+                      octoprint.plugin.AssetPlugin,
                       octoprint.plugin.TemplatePlugin,
                       octoprint.plugin.SettingsPlugin):
 
@@ -19,6 +41,12 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
         self.config = dict()
         self.device = None
         self.last_status = None
+        self._refresh_lock = threading.Lock()
+        self._refreshing = False
+        self._last_refresh = 0.0
+        # Last state pushed to the browser, so a failure that repeats on every poll
+        # produces one popup and one log line rather than hundreds.
+        self._notified_state = None
 
 
     def get_settings_defaults(self):
@@ -30,6 +58,9 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
 
 
     def on_settings_initialized(self):
+        # Route the tapo module's logs through the plugin logger. Once, not on every
+        # settings save.
+        tapo.log = self._logger
         self.reload_settings()
 
 
@@ -48,7 +79,13 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
 
     def _reconnect(self):
         self._logger.info(f"Connecting to Tapo device at {self.config['address']}")
-        self.device = P100(self.config["address"], self.config["username"], self.config["password"])
+        self.device = P100(
+            self.config["address"],
+            self.config["username"],
+            self.config["password"],
+            # Keep the legacy protocol's RSA key out of the world-readable /tmp.
+            keypair_file=os.path.join(self.get_plugin_data_folder(), "tapo.key"),
+        )
 
     def reload_settings(self):
         for k, v in self.get_settings_defaults().items():
@@ -62,12 +99,12 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
                 v = self._settings.get_boolean([k])
 
             self.config[k] = v
-            self._logger.debug("{}: {}".format(k, v))
+            self._logger.debug("{}: {}".format(k, _mask(k, v)))
         try:
-            self._logger.info(f"Config: {self.config}")
-            tapo.log = self._logger
+            summary = ", ".join(f"{k}={_mask(k, v)}" for k, v in self.config.items())
+            self._logger.info(f"Config: {summary}")
             self._reconnect()
-        except:
+        except Exception:
             self._logger.exception(f"Failed to connect to Tapo device")
 
 
@@ -81,29 +118,68 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
         psucontrol_helpers['register_plugin'](self)
 
 
-    def turn_psu_on(self):
+    def _describe(self, exc):
+        """Map an exception to a (state, human readable cause) pair."""
+        if isinstance(exc, ThirdPartyBlockedError):
+            return "blocked", (
+                "The Tapo device refused local access (HTTP 403). Open the Tapo app, "
+                "select this device and enable 'Third-Party Compatibility' (device "
+                "Settings, or Me > Tapo Lab). Firmware 1.4.x turns this off again "
+                "after an update."
+            )
+        if isinstance(exc, TapoAuthError):
+            return "auth_failed", (
+                "The Tapo device rejected the configured credentials. Use the e-mail "
+                "and password of the TP-Link account that owns the device; both are "
+                "case sensitive."
+            )
+        return "error", (
+            f"Cannot reach the Tapo device at {self.config.get('address')}: {exc}"
+        )
+
+    def _notify(self, state, message=None):
+        """Push a state change to the browser, only when the state actually changed."""
+        if state == self._notified_state:
+            return
+        self._notified_state = state
+        try:
+            self._plugin_manager.send_plugin_message(
+                self._identifier, dict(state=state, message=message)
+            )
+        except Exception:
+            self._logger.exception("Failed to send plugin message")
+
+    def _handle_error(self, action, exc):
+        """Log one actionable line instead of a stack trace, and tell the UI."""
+        state, message = self._describe(exc)
+        if state == self._notified_state:
+            # Same failure as last time. PSU Control keeps polling, do not flood the log.
+            self._logger.debug(f"{action}: {message}")
+        else:
+            self._logger.error(f"{action}: {message}")
+            if state == "error":
+                self._logger.debug("Details", exc_info=True)
+        self._notify(state, message)
+
+    def _switch(self, on):
+        action = "Switching PSU On" if on else "Switching PSU Off"
+        self._logger.debug(action)
         if not self.device:
             self._reconnect()
-        self._logger.debug("Switching PSU On")
         try:
-            self.device.set_status(True)
-            self.last_status = True
-        except:
-            self._logger.exception(f"Failed to switch PSU On")
+            self.device.set_status(on)
+        except Exception as e:
             self.device = None
+            self._handle_error(action, e)
             raise
+        self.last_status = on
+        self._notify("ok")
+
+    def turn_psu_on(self):
+        self._switch(True)
 
     def turn_psu_off(self):
-        if not self.device:
-            self._reconnect()
-        self._logger.debug("Switching PSU Off")
-        try:
-            self.device.set_status(False)
-            self.last_status = False
-        except:
-            self._logger.exception(f"Failed to switch PSU Off")
-            self.device = None
-            raise
+        self._switch(False)
 
 
     def _fetch_psu_state(self):
@@ -112,22 +188,58 @@ class PSUControl_Tapo(octoprint.plugin.StartupPlugin,
         self._logger.debug("get_psu_state")
         try:
             self.last_status = self.device.get_status()
-        except:
-            self._logger.exception(f"Failed to get PSU state")
+        except Exception as e:
             self.device = None
+            self._handle_error("Failed to get PSU state", e)
             raise
+        self._notify("ok")
+
+    def _refresh_in_background(self):
+        try:
+            self._fetch_psu_state()
+        except Exception:
+            pass  # already reported by _handle_error
+        finally:
+            with self._refresh_lock:
+                self._refreshing = False
+                self._last_refresh = time.monotonic()
 
     def get_psu_state(self):
-        if not self.last_status:
-            self._fetch_psu_state()
-        else:
-            threading.Thread(target=self._fetch_psu_state).start()
+        if self.last_status is None:
+            # Nothing cached yet, so the caller has to wait for a real answer. Throttle
+            # it all the same: while the device is unreachable this is hit on every poll.
+            with self._refresh_lock:
+                due = time.monotonic() - self._last_refresh >= MIN_REFRESH_INTERVAL
+                self._last_refresh = time.monotonic()
+            if due:
+                try:
+                    self._fetch_psu_state()
+                except Exception:
+                    pass  # already reported by _handle_error
+            return bool(self.last_status)
+
+        # Refresh in the background, at most one thread in flight at a time.
+        with self._refresh_lock:
+            start = (not self._refreshing
+                     and time.monotonic() - self._last_refresh >= MIN_REFRESH_INTERVAL)
+            if start:
+                self._refreshing = True
+        if start:
+            threading.Thread(target=self._refresh_in_background, daemon=True).start()
         return self.last_status
 
     def get_template_configs(self):
         return [
             dict(type="settings", custom_bindings=False)
         ]
+
+    def is_template_autoescaped(self):
+        # The settings template only contains knockout bindings, no HTML pushed in
+        # through variables, so autoescaping is safe.
+        return True
+
+    def get_assets(self):
+        return dict(js=["js/psucontrol_tapo.js"])
 
 
     def get_update_information(self):
