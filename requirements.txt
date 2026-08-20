@@ -1,3 +1,2 @@
-OctoPrint
 requests
 pycryptodome

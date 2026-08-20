@@ -1,0 +1,8 @@
+# setup.py reads requirements.txt at build time, so it has to ship in the sdist too,
+# otherwise installing from a source archive fails with FileNotFoundError.
+include requirements.txt
+include README.md
+include LICENSE
+recursive-include octoprint_psucontrol_tapo/static *
+recursive-include octoprint_psucontrol_tapo/templates *
+recursive-include octoprint_psucontrol_tapo/translations *
